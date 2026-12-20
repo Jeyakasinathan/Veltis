@@ -1247,6 +1247,64 @@ val prepareMinecraft by tasks.registering {
 // ---------------------------------------------------------------------------
 
 /**
+ * Whether *this* build bundles host-compiled native libraries into the
+ * distributable — decided once, here, because three consumers have to agree:
+ *
+ *   * `:launcher` reads [veltisLocalNativeBundleActive] to decide whether
+ *     `uberJar` depends on `:veltis-native:stageLocalNativeBundle` at all;
+ *   * `:veltis-native` reads it (plus its own toolchain checks) to decide
+ *     whether that task compiles anything;
+ *   * `:patcher`'s test JVM reads it to hold the packaged jar against the
+ *     decision that produced it — natives present when bundling ran, absent
+ *     when it did not.
+ *
+ * CI is decided first, and alone. On a CI run the property is never parsed, so
+ * `-PveltisLocalNativeBundle=<anything>` can neither enable the feature nor
+ * fail the build there: the protection does not depend on the value being
+ * well-formed, which is what "CI must remain protected even if the local
+ * property is accidentally passed" requires.
+ *
+ * `providers.environmentVariable` rather than `System.getenv` because the
+ * Gradle configuration cache is a feature of this build: an environment read
+ * Gradle cannot see is a decision the cache would happily reuse on a machine
+ * where the answer differs.
+ */
+val veltisIsCiEnvironment: Boolean =
+    providers.environmentVariable("CI").orElse("")
+        .map { it.equals("true", ignoreCase = true) }.get() ||
+        providers.environmentVariable("GITHUB_ACTIONS").orElse("")
+            .map { it.equals("true", ignoreCase = true) }.get()
+
+val veltisLocalNativeBundleRequested: Boolean =
+    if (veltisIsCiEnvironment) {
+        false
+    } else when (
+        val raw = providers.gradleProperty("veltisLocalNativeBundle").orNull?.trim().orEmpty()
+    ) {
+        "" -> true
+        "true", "1", "yes" -> true
+        "false", "0", "no" -> false
+        else -> throw GradleException(
+            "-PveltisLocalNativeBundle='$raw' must be true or false.\n" +
+                "  It turns local native bundling on (true, the default) or off (false)." +
+                "  On CI it is ignored either way."
+        )
+    }
+
+val veltisLocalNativeBundleActive = !veltisIsCiEnvironment && veltisLocalNativeBundleRequested
+
+/** Why bundling is not happening; empty when it is. */
+val veltisLocalNativeBundleSkipReason = when {
+    veltisIsCiEnvironment -> "CI environment (CI=true or GITHUB_ACTIONS=true)"
+    !veltisLocalNativeBundleRequested -> "-PveltisLocalNativeBundle=false"
+    else -> ""
+}
+
+extra["veltisIsCiEnvironment"] = veltisIsCiEnvironment
+extra["veltisLocalNativeBundleActive"] = veltisLocalNativeBundleActive
+extra["veltisLocalNativeBundleSkipReason"] = veltisLocalNativeBundleSkipReason
+
+/**
  * The distributable: the launcher, with no Minecraft code inside it.
  *
  * <p>Exactly one file, always `build/distributions/veltis.jar`. The name is a

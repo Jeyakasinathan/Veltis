@@ -419,6 +419,16 @@ val compileJavaVersionGuard = tasks.register<JavaCompile>("compileJavaVersionGua
     options.encoding = "UTF-8"
 }
 
+// The local-native-bundle policy is decided once, in the root build script, so
+// this wiring, `:veltis-native`'s staging task and the test JVMs that inspect
+// the packaged jar cannot disagree about whether a build bundles natives. On CI
+// the answer is false there and here, and `uberJar` then has no native task in
+// its graph at all — the CI jar is packaged exactly as it was before this
+// feature existed.
+@Suppress("UNCHECKED_CAST")
+val localNativeBundleActive = rootProject.extensions.extraProperties
+    .get("veltisLocalNativeBundleActive") as Boolean
+
 tasks.register("uberJar", Jar::class) {
     dependsOn(
         ":patcher:jar",
@@ -437,6 +447,13 @@ tasks.register("uberJar", Jar::class) {
         compileJavaVersionGuard,
         writeBootstrapLibraries
     )
+    // Local-only: compiles the host's native modules and stages them under
+    // `META-INF/veltis/native/<platform>/`, which the `generated-resources`
+    // copy below packs. Absent from the graph on CI, so the CI jar carries no
+    // native binaries and needs no native toolchain.
+    if (localNativeBundleActive) {
+        dependsOn(":veltis-native:stageLocalNativeBundle")
+    }
     archiveBaseName.set("veltismc")
     archiveClassifier.set("")
     archiveVersion.set("1.0")
@@ -472,6 +489,16 @@ tasks.register("uberJar", Jar::class) {
     // use. One format ships, and it is the bytecode one.
     from(rootProject.layout.buildDirectory.dir("generated-resources")) {
         include("META-INF/veltis/**")
+    }
+
+    // When this build does not bundle natives, `META-INF/veltis/native/**` must
+    // not reach the jar even if an earlier local build staged some there: a
+    // stale directory outside this task's inputs is exactly how an opt-out (or
+    // a CI run over a reused workspace) would otherwise ship binaries it never
+    // compiled. The exclusion is the guarantee; the staging task's own clearing
+    // is what keeps the directory honest between runs.
+    if (!localNativeBundleActive) {
+        exclude("META-INF/veltis/native/**")
     }
 
     // 1. Patch-engine and launcher own dependencies

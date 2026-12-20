@@ -41,6 +41,11 @@ dependencies {
     api("org.apache.logging.log4j:log4j-api:2.26.0")
     api("org.apache.logging.log4j:log4j-core:2.26.0")
     testRuntimeOnly("org.apache.logging.log4j:log4j-jul:2.25.2")
+    // Test-scope only: the local-native-bundle packaging test asserts the jar's
+    // native manifest against the same platform key and ABI constant the loader
+    // will use at startup. `implementation` would pull the native module into
+    // the decompiler's classpath for no reason; nothing here ships.
+    testImplementation(project(":veltis-native"))
 }
 
 // GradlePipelineTest reads the packaged jar rather than the packaging script,
@@ -53,6 +58,14 @@ tasks.test {
     dependsOn(
         rootProject.tasks.named("packageVeltisMC"),
         rootProject.tasks.named("generateBuildMetadata"),
+    )
+    // Whether THIS build bundles host-native libraries into the jar is the root
+    // script's decision; the packaging test holds the jar to it — no native
+    // entries when the answer is no (a CI run or -PveltisLocalNativeBundle=false),
+    // a fully verified manifest when yes.
+    systemProperty(
+        "veltis.localNativeBundle.active",
+        rootProject.extensions.extraProperties.get("veltisLocalNativeBundleActive"),
     )
 }
 

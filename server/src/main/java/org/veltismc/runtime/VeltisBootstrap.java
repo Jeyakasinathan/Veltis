@@ -4,6 +4,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.veltismc.nativeengine.NativeConfig;
 import org.veltismc.nativeengine.NativeBuildMetadata;
+import org.veltismc.nativeengine.NativeBundledExtractor;
 import org.veltismc.nativeengine.NativeDistributionConfig;
 import org.veltismc.nativeengine.NativeDistributionManager;
 import org.veltismc.nativeengine.NativeEngine;
@@ -102,10 +103,20 @@ public final class VeltisBootstrap {
      * Attempts native initialization once, logging the outcome. A missing or
      * incompatible library is reported and leaves the server on Java fallbacks.
      *
-     * <p>The selective distribution runs first so a verified library is in
-     * place before the loader looks for one; it is equally non-fatal, and a
-     * platform this release skipped is reported as the informational
-     * "continuing with Java fallback" line rather than as an error.
+     * <p>The resolution order is explicit and deterministic:
+     * <ol>
+     *   <li>an explicit {@code veltis.native.path} — the bundled pass declines
+     *       when one is set, and so does the distribution;</li>
+     *   <li>libraries bundled inside this very JAR, extracted and checksum
+     *       verified into {@code <home>/native/<platform>};</li>
+     *   <li>the commit-pinned GitHub distribution, when it is enabled;</li>
+     *   <li>the Java implementation.</li>
+     * </ol>
+     * The bundled pass runs first on purpose: a library this build compiled
+     * must never lose to an older one an earlier run downloaded into the same
+     * directory, which is why the published distribution is only consulted when
+     * this JAR carries nothing usable for the running platform. Every path is
+     * equally non-fatal.
      */
     private static void initializeNative(Path home) {
         try {
@@ -116,9 +127,22 @@ public final class VeltisBootstrap {
             }
 
             var config = NativeConfig.load(home);
-            var distribution = NativeDistributionManager.ensureInstalled(
-                    home, config, NativeDistributionConfig.load(home), NativeBuildMetadata.identity());
-            reportDistribution(distribution);
+            var platform = org.veltismc.nativeengine.NativeLoader.platformKey();
+            LOG.info("Native platform detected: {}", platform);
+
+            var bundled = NativeBundledExtractor.tryExtract(home, config);
+            NativeDistributionManager.Result distribution;
+            if (bundled.isPresent()
+                    && bundled.get().outcome() != NativeDistributionManager.Outcome.INSTALL_FAILED) {
+                distribution = bundled.get();
+                reportBundled(distribution);
+            } else {
+                reportBundledDecline(config, platform, bundled);
+                distribution = NativeDistributionManager.ensureInstalled(
+                        home, config, NativeDistributionConfig.load(home), NativeBuildMetadata.identity());
+                reportDistribution(distribution);
+            }
+
             var status = NativeEngine.shared().initialize(config);
             if (status.available()) {
                 LOG.info("Native support enabled: {}", status.summary());
@@ -158,6 +182,49 @@ public final class VeltisBootstrap {
         } catch (Throwable t) {
             org.veltismc.nativeengine.redstone.NativeRedstoneBridge.setEnabledByConfig(false);
             LOG.warn("Failed to initialize native support; Java fallback remains active", t);
+        }
+    }
+
+    /**
+     * Says out loud what the bundled-JAR pass decided: that libraries were
+     * found, where they landed, and that their checksums verified. The detail
+     * line comes from the extractor and already carries the extraction path and
+     * the extracted/reused counts, so this is the one operator-facing statement
+     * of "this jar brought its own native libraries".
+     */
+    private static void reportBundled(NativeDistributionManager.Result result) {
+        switch (result.outcome()) {
+            case INSTALLED -> LOG.info("Bundled native libraries found in this JAR for {}: {}",
+                    result.platform(), result.detail());
+            case REUSED -> LOG.info("Bundled native libraries found in this JAR for {}; "
+                    + "already extracted and verified: {}", result.platform(), result.detail());
+            case LOCKED -> LOG.info("Bundled native libraries found in this JAR for {}, but another "
+                    + "process is extracting them: {}", result.platform(), result.detail());
+            default -> LOG.warn("Bundled native libraries for {} could not be installed ({}); "
+                    + "Java fallback remains active", result.platform(), result.detail());
+        }
+    }
+
+    /**
+     * Says why this JAR contributed nothing, so the log never leaves the reader
+     * guessing between "the jar had no natives", "an explicit path was pinned"
+     * and "native support is off" — three different facts that all look like a
+     * silent miss.
+     */
+    private static void reportBundledDecline(
+            NativeConfig config, String platform,
+            java.util.Optional<NativeDistributionManager.Result> bundled) {
+        if (bundled.isPresent()) {
+            LOG.warn("Bundled native libraries for {} could not be used ({}); checking the "
+                    + "published native distribution", platform, bundled.get().detail());
+        } else if (config.hasLibraryPath()) {
+            LOG.info("Explicit native library path configured ({}); bundled JAR libraries and "
+                    + "the published distribution are both bypassed", config.libraryPath());
+        } else if (!config.enabled()) {
+            LOG.info("Native support is disabled by {}; no native libraries are looked for",
+                    NativeConfig.ENABLED_PROPERTY);
+        } else {
+            LOG.info("No bundled native libraries in this JAR for {}", platform);
         }
     }
 

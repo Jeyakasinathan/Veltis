@@ -640,7 +640,8 @@ val analyzeNativeStatic by tasks.registering {
             val cSources = fileTree(projectDir).matching {
                 include("modules/**/*.c", "tests/**/*.c")
             }.files.sortedBy { it.relativeTo(projectDir).path }
-            val includeDirs = listOf(file("include"), file("modules/transform"))
+            val includeDirs = listOf(file("include")) +
+                file("modules").listFiles { f -> f.isDirectory }.orEmpty().sortedBy { it.name }
             val analyzed = mutableListOf<String>()
             for (source in cSources) {
                 val command = mutableListOf(
@@ -2403,6 +2404,252 @@ val generateNativeCommitManifest by tasks.registering {
         }
         logger.lifecycle(
             "Wrote ${manifestFile.name} for $tag with SHA-256 checksums from local archives"
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local-only JAR bundling
+//
+// A local `./gradlew build` compiles the host's native modules and packs them
+// into the distributable under META-INF/veltis/native/<platform>/, so a
+// developer's jar carries the libraries for the machine it was built on and
+// never has to download them from a GitHub release.
+//
+// The CI/property half of the policy lives in the root build script — one
+// decision, read by :launcher, by this module and by the tests that inspect the
+// packaged jar. This module adds the toolchain half: is this a platform we can
+// build for, is CMake here, is a compiler here.
+//
+// Four outcomes, always stated out loud and never silent:
+//   disabled  CI, or -PveltisLocalNativeBundle=false
+//   skipped   no toolchain, an unsupported or cross target, or no modules
+//   failed    a missing/empty/mismatched library fails the build, so a jar can
+//             never be packaged from an earlier build's bytes
+//   bundled   every module copied, re-hashed, and recorded in the manifest
+// ---------------------------------------------------------------------------
+
+/** Whether a C compiler this CMake invocation can actually use is available. */
+fun localNativeCompilerPresent(): Boolean {
+    // An explicit choice wins. Whatever it names, CMake will try to use it; a
+    // name CMake cannot find is CMake's error to report, not ours to skip past.
+    val explicit = providers.gradleProperty("veltisNativeCc").orNull?.takeIf { it.isNotBlank() }
+        ?: System.getenv("CC")?.takeIf { it.isNotBlank() }
+    if (explicit != null) return true
+    // A toolchain file names its own compiler, on every configure.
+    if (nativeToolchainFile.get().isNotBlank()) return true
+    // Windows is left to CMake: a Visual Studio generator finds `cl` without it
+    // ever being on PATH, so an absent cl.exe proves nothing there.
+    if (System.getProperty("os.name", "").lowercase().contains("win")) return true
+    return listOf("cc", "clang", "gcc").any { findOnPath(it) != null }
+}
+
+/** The platform keys this repository knows how to build a native bundle for. */
+val localNativeBundleSupportedPlatforms = setOf(
+    "windows-x86_64",
+    "windows-aarch64",
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos-x86_64",
+    "macos-aarch64",
+)
+
+/** Whether CMake is reachable — on PATH, or named by a property or the environment. */
+val localNativeCmakePresent = findOnPath("cmake") != null ||
+    providers.gradleProperty("veltisNativeCmake").orNull?.isNotBlank() == true ||
+    providers.environmentVariable("CMAKE").orNull?.isNotBlank() == true
+
+val localNativeBundlePolicy = rootProject.extensions.extraProperties
+
+/** Why nothing will be compiled for this platform; null when it will be. */
+val localNativeBundleSkipReason: String? = when {
+    localNativeBundlePolicy.get("veltisIsCiEnvironment") as Boolean ->
+        "disabled: CI environment (CI=true or GITHUB_ACTIONS=true)"
+    !(localNativeBundlePolicy.get("veltisLocalNativeBundleActive") as Boolean) ->
+        "disabled: -PveltisLocalNativeBundle=false"
+    nativeCrossCompiling ->
+        "skipped: $nativePlatform is a cross-compilation target, and this jar must hold" +
+            " libraries for the machine it is built on"
+    nativePlatform !in localNativeBundleSupportedPlatforms ->
+        "skipped: unsupported platform $nativePlatform"
+    !localNativeCmakePresent ->
+        "skipped: CMake not found on PATH (install CMake, or set -PveltisNativeCmake=/path/to/cmake)"
+    !localNativeCompilerPresent() ->
+        "skipped: no C compiler found on PATH (install one, or set CC=/path/to/cc)"
+    else -> null
+}
+
+val localNativeBundleRoot = rootProject.layout.buildDirectory.dir("generated-resources/META-INF/veltis/native")
+
+val stageLocalNativeBundle by tasks.registering {
+    group = "native"
+    description = "Stages host-compiled native libraries into generated-resources for JAR bundling"
+
+    if (localNativeBundleSkipReason == null) {
+        // Only a real compile puts this task in the native build graph, so a
+        // machine with no toolchain (or a CI run) never configures CMake.
+        dependsOn(buildNative)
+        inputs.dir(nativeOutputDir).withPropertyName("nativeOutputDir")
+    }
+    inputs.property("localNativeBundleSkipReason", localNativeBundleSkipReason ?: "")
+    inputs.property("nativePlatform", nativePlatform)
+    outputs.dir(localNativeBundleRoot).withPropertyName("localNativeBundleRoot")
+
+    doLast {
+        val bundleRoot = localNativeBundleRoot.get().asFile
+        // Clear before deciding anything. Whatever an earlier build staged has to
+        // be gone first, or a skip in this run would still ship yesterday's
+        // binaries — the one packaging error this task exists to prevent.
+        if (bundleRoot.exists() && !bundleRoot.deleteRecursively()) {
+            throw GradleException("could not clear stale local native bundle directory: $bundleRoot")
+        }
+
+        // The directory still has to exist after a skip: it is this task's
+        // declared output, and an absent output would make every later build
+        // re-run a task that has nothing to do. It stays empty, so the jar gains
+        // no native entries from it.
+        fun reportSkip(reason: String) {
+            bundleRoot.mkdirs()
+            logger.lifecycle("Local native bundle: {}; packaging a Java-only JAR", reason)
+        }
+
+        localNativeBundleSkipReason?.let { reason ->
+            reportSkip(reason)
+            return@doLast
+        }
+
+        val outDir = nativeOutputDir.get().asFile
+        val buildInfoFile = nativeBuildInfoFile.get().asFile
+        if (!buildInfoFile.isFile) {
+            throw GradleException(
+                "native build metadata missing after buildNative: $buildInfoFile\n" +
+                    "  Reason: the bundled manifest is generated from it, so a native build" +
+                    " that wrote no metadata cannot be bundled\n" +
+                    "  Fix: run :veltis-native:configureNative, then :veltis-native:buildNative"
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        val buildInfo = JsonSlurper().parse(buildInfoFile) as Map<String, Any?>
+        val builtFor = buildInfo["platform"]?.toString()
+        if (builtFor != nativePlatform) {
+            throw GradleException(
+                "native build metadata was produced for '$builtFor' but this build targets" +
+                    " '$nativePlatform'\n" +
+                    "  Reason: bundling a library built for another platform would put a" +
+                    " binary this JVM cannot load into the jar\n" +
+                    "  Fix: delete native/build/cmake and rebuild"
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        val modules = (buildInfo["modules"] as? List<String>).orEmpty()
+        if (modules.isEmpty()) {
+            reportSkip("skipped: the CMake tree declared no native modules")
+            return@doLast
+        }
+        val abiVersion = (buildInfo["abiVersion"] as? Number)?.toInt()
+            ?: throw GradleException("native build metadata has no abiVersion: $buildInfoFile")
+
+        val platformDir = File(bundleRoot, nativePlatform)
+        platformDir.mkdirs()
+
+        val moduleEntries = mutableListOf<Map<String, Any?>>()
+        for (moduleName in modules) {
+            // Module names become directory names on disk and inside the jar, so
+            // the same shape the loader accepts is the shape accepted here.
+            if (!moduleName.matches(Regex("[a-z][a-z0-9_]*"))) {
+                throw GradleException("native build metadata names an invalid module: '$moduleName'")
+            }
+            val libFileName = libraryName(moduleName, nativePlatform)
+            val sourceLib = File(outDir, libFileName)
+            if (!sourceLib.isFile || sourceLib.length() <= 0L) {
+                throw GradleException(
+                    "expected native library missing or empty after buildNative: $sourceLib\n" +
+                        "  Reason: module '$moduleName' is declared in the build metadata but" +
+                        " was not produced, so the jar would ship an incomplete bundle\n" +
+                        "  Fix: run :veltis-native:buildNative and read its output"
+                )
+            }
+            val targetModuleDir = File(platformDir, moduleName)
+            targetModuleDir.mkdirs()
+            val targetLib = File(targetModuleDir, libFileName)
+            sourceLib.copyTo(targetLib, overwrite = true)
+
+            moduleEntries += linkedMapOf(
+                "name" to moduleName,
+                "library" to libFileName,
+                "abiVersion" to abiVersion,
+                // Hashed from the copy, not the source: what the manifest records
+                // has to be the bytes that are about to be packaged.
+                "sha256" to sha256(targetLib),
+                "sizeBytes" to targetLib.length(),
+            )
+        }
+
+        val manifest = linkedMapOf<String, Any?>(
+            "schemaVersion" to 1,
+            "kind" to "veltis-local-native-bundle",
+            "platform" to nativePlatform,
+            "os" to buildInfo["os"],
+            "architecture" to buildInfo["architecture"],
+            "abiVersion" to abiVersion,
+            "modules" to moduleEntries,
+        )
+        val manifestFile = File(platformDir, "manifest.json")
+        manifestFile.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(manifest)) + "\n", Charsets.UTF_8)
+
+        // Verify the bundle from the manifest's own bytes before anything is
+        // packaged: a manifest that disagrees with the files beside it is what
+        // the runtime would reject at startup, and finding it here costs a hash
+        // rather than a failed server start.
+        @Suppress("UNCHECKED_CAST")
+        val written = JsonSlurper().parse(manifestFile) as Map<String, Any?>
+        if (written["platform"] != nativePlatform || written["abiVersion"] != abiVersion) {
+            throw GradleException("staged native manifest does not describe $nativePlatform: $manifestFile")
+        }
+        @Suppress("UNCHECKED_CAST")
+        val writtenModules = written["modules"] as? List<Map<String, Any?>> ?: emptyList()
+        if (writtenModules.size != moduleEntries.size) {
+            throw GradleException(
+                "staged native manifest records ${writtenModules.size} modules but " +
+                    "${moduleEntries.size} were staged: $manifestFile"
+            )
+        }
+        for (entry in writtenModules) {
+            val name = entry["name"]?.toString()
+                ?: throw GradleException("staged native manifest has a module with no name: $manifestFile")
+            val fileName = entry["library"]?.toString()
+                ?: throw GradleException("staged native manifest has no library for $name: $manifestFile")
+            val expected = entry["sha256"]?.toString()
+                ?: throw GradleException("staged native manifest has no sha256 for $name: $manifestFile")
+            val staged = File(File(platformDir, name), fileName)
+            if (!staged.isFile || staged.length() <= 0L) {
+                throw GradleException("staged native library is missing or empty: $staged")
+            }
+            val actual = sha256(staged)
+            if (!actual.equals(expected, ignoreCase = true)) {
+                throw GradleException(
+                    "checksum mismatch for the staged native library $name\n" +
+                        "  Manifest: $expected\n" +
+                        "  File:     $actual\n" +
+                        "  Path:     $staged\n" +
+                        "  Reason: the jar would carry a library whose recorded digest does not" +
+                        " describe it, and the runtime would refuse it at startup"
+                )
+            }
+        }
+
+        logger.lifecycle(
+            "Local native bundle: native libraries successfully bundled for {}: {}",
+            nativePlatform,
+            moduleEntries.joinToString(", ") { "${it["name"]} (${it["library"]})" }
+        )
+        logger.lifecycle(
+            "Local native bundle: manifest {} records platform {}, architecture {}, ABI {} " +
+                "and a verified SHA-256 for every library",
+            manifestFile.relativeTo(rootProject.projectDir),
+            written["platform"],
+            written["architecture"],
+            written["abiVersion"]
         )
     }
 }
